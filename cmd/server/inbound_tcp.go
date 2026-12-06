@@ -2,6 +2,7 @@ package main
 
 import (
 	"anytls/limiter"
+	"anytls/proxy"
 	"anytls/proxy/padding"
 	"anytls/proxy/session"
 	"anytls/stats"
@@ -37,41 +38,47 @@ func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
 		}
 	}()
 
-	tlsConn := tls.Server(c, s.tlsConfig)
+	tlsConn := tls.Server(proxy.NewBufferedConn(c), s.tlsConfig)
 	c = tlsConn
 	defer c.Close()
 	_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
 
 	b := buf.NewPacket()
-	defer b.Release()
+	released := false
+	defer func() {
+		if !released {
+			b.Release()
+		}
+	}()
 
 	n, err := b.ReadOnceFrom(c)
 	if err != nil {
 		logrus.Debugln("ReadOnceFrom:", err)
 		return
 	}
-	c = bufio.NewCachedConn(c, b)
 
 	by, err := b.ReadBytes(32)
 	if err != nil {
 		b.Resize(0, n)
-		fallback(ctx, c)
+		fallback(ctx, bufio.NewCachedConn(c, b))
 		return
 	}
-	id, ok, authErr := s.auth.Authenticate(c.RemoteAddr().String(), hex.EncodeToString(by), 0)
+	var hexBuf [64]byte
+	hex.Encode(hexBuf[:], by)
+	id, ok, authErr := s.auth.Authenticate(c.RemoteAddr().String(), string(hexBuf[:]), 0)
 	if authErr != nil {
 		logrus.Warnln("auth backend error from", c.RemoteAddr(), ":", authErr)
 	}
 	if !ok {
 		b.Resize(0, n)
-		fallback(ctx, c)
+		fallback(ctx, bufio.NewCachedConn(c, b))
 		return
 	}
 
 	by, err = b.ReadBytes(2)
 	if err != nil {
 		b.Resize(0, n)
-		fallback(ctx, c)
+		fallback(ctx, bufio.NewCachedConn(c, b))
 		return
 	}
 	paddingLen := binary.BigEndian.Uint16(by)
@@ -79,12 +86,19 @@ func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
 		_, err = b.ReadBytes(int(paddingLen))
 		if err != nil {
 			b.Resize(0, n)
-			fallback(ctx, c)
+			fallback(ctx, bufio.NewCachedConn(c, b))
 			return
 		}
 	}
 
 	_ = tlsConn.SetDeadline(time.Time{})
+
+	if b.Len() > 0 {
+		c = bufio.NewCachedConn(c, b)
+	} else {
+		b.Release()
+		released = true
+	}
 
 	var conn *stats.Conn
 	if s.stats != nil {

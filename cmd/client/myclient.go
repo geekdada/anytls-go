@@ -45,14 +45,28 @@ func (c *myClient) createOutboundConnection(ctx context.Context) (net.Conn, erro
 		return nil, err
 	}
 
-	b := buf.NewPacket()
+	var paddingLen int
+	var padBuf [4]int
+	if pad := padding.DefaultPaddingFactory.Load().AppendRecordPayloadSizes(padBuf[:0], 0); len(pad) > 0 {
+		paddingLen = pad[0]
+	}
+
+	totalLen := len(passwordSha256) + 2 + paddingLen
+	if totalLen <= 1088 {
+		var stackBuf [1088]byte
+		copy(stackBuf[:], passwordSha256)
+		binary.BigEndian.PutUint16(stackBuf[len(passwordSha256):], uint16(paddingLen))
+		if _, err = conn.Write(stackBuf[:totalLen]); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+
+	b := buf.NewSize(totalLen)
 	defer b.Release()
 
 	b.Write(passwordSha256)
-	var paddingLen int
-	if pad := padding.DefaultPaddingFactory.Load().GenerateRecordPayloadSizes(0); len(pad) > 0 {
-		paddingLen = pad[0]
-	}
 	binary.BigEndian.PutUint16(b.Extend(2), uint16(paddingLen))
 	if paddingLen > 0 {
 		b.WriteZeroN(paddingLen)

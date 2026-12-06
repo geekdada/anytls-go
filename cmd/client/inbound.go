@@ -5,6 +5,7 @@ import (
 	"context"
 	"net"
 	"runtime/debug"
+	"sync"
 
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
@@ -17,6 +18,12 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+var inboundReaderPool = sync.Pool{
+	New: func() any {
+		return std_bufio.NewReaderSize(nil, 4096)
+	},
+}
+
 func handleTcpConnection(ctx context.Context, c net.Conn, s *myClient) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -25,7 +32,12 @@ func handleTcpConnection(ctx context.Context, c net.Conn, s *myClient) {
 	}()
 	defer c.Close()
 
-	reader := std_bufio.NewReader(c)
+	reader := inboundReaderPool.Get().(*std_bufio.Reader)
+	reader.Reset(c)
+	defer func() {
+		reader.Reset(nil)
+		inboundReaderPool.Put(reader)
+	}()
 	headerBytes, err := reader.Peek(1)
 	if err != nil {
 		return

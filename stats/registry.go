@@ -14,6 +14,14 @@ import (
 	"time"
 )
 
+const streamShardCount = 32
+
+type streamShard struct {
+	mu      sync.RWMutex
+	streams map[*StreamStats]struct{}
+	_       [40]byte // pad to avoid false sharing between shards
+}
+
 // Kickable is implemented by anything the stats API can disconnect — in
 // practice, *proxy/session.Session. Keeping it as an interface lets stats
 // avoid importing the session package (which would create an import cycle
@@ -23,12 +31,15 @@ type Kickable interface {
 }
 
 // UserStat aggregates traffic and active sessions for one client id.
-// Tx/Rx are touched on the hot path and are deliberately lock-free.
+// Tx/Rx are touched on the hot path and are deliberately lock-free and
+// cache-line separated to prevent false sharing under full-duplex load.
 type UserStat struct {
 	ID string
 
 	Tx atomic.Int64
+	_  [56]byte
 	Rx atomic.Int64
+	_  [56]byte
 
 	mu       sync.Mutex
 	sessions map[Kickable]*sessionInfo
@@ -50,20 +61,22 @@ type Registry struct {
 	users map[string]*UserStat
 	now   func() time.Time
 
-	streamMu sync.RWMutex
-	streams  map[*StreamStats]struct{}
+	shards [streamShardCount]streamShard
 
 	deviceMu sync.Mutex
 	devices  map[deviceKey]*Conn
 }
 
 func NewRegistry() *Registry {
-	return &Registry{
+	r := &Registry{
 		users:   make(map[string]*UserStat),
 		now:     time.Now,
-		streams: make(map[*StreamStats]struct{}),
 		devices: make(map[deviceKey]*Conn),
 	}
+	for i := range r.shards {
+		r.shards[i].streams = make(map[*StreamStats]struct{})
+	}
+	return r
 }
 
 // deviceKey identifies one logical client device on the server. anytls has no
@@ -160,18 +173,20 @@ func hostOnly(addr string) string {
 // Conn), streamID is the stream number within that connection. The record
 // starts in the "connect" state.
 func (r *Registry) TraceStream(authID string, connID, streamID uint32) *StreamStats {
+	now := r.now()
 	s := &StreamStats{
 		authID:      authID,
 		connID:      connID,
 		streamID:    streamID,
-		initialTime: r.now(),
+		initialTime: now,
 		now:         r.now,
 	}
 	s.state.Store(int32(StreamStateConnecting))
-	s.lastActive.Store(r.now().UnixNano())
-	r.streamMu.Lock()
-	r.streams[s] = struct{}{}
-	r.streamMu.Unlock()
+	s.lastActive.Store(now.UnixNano())
+	sh := &r.shards[(connID^streamID)&(streamShardCount-1)]
+	sh.mu.Lock()
+	sh.streams[s] = struct{}{}
+	sh.mu.Unlock()
 	return s
 }
 
@@ -182,9 +197,10 @@ func (r *Registry) UntraceStream(s *StreamStats) {
 		return
 	}
 	s.SetState(StreamStateClosed)
-	r.streamMu.Lock()
-	delete(r.streams, s)
-	r.streamMu.Unlock()
+	sh := &r.shards[(s.connID^s.streamID)&(streamShardCount-1)]
+	sh.mu.Lock()
+	delete(sh.streams, s)
+	sh.mu.Unlock()
 }
 
 // Attach records that a session belongs to id and returns the per-user stat
@@ -311,12 +327,15 @@ func (r *Registry) Kick(ids []string) int {
 // DumpStreams returns one StreamEntry per live stream, sorted by
 // (Auth, Connection, Stream) — identical ordering to hysteria 2.
 func (r *Registry) DumpStreams() []StreamEntry {
-	r.streamMu.RLock()
-	entries := make([]StreamEntry, 0, len(r.streams))
-	for s := range r.streams {
-		entries = append(entries, s.entry())
+	entries := make([]StreamEntry, 0)
+	for i := range r.shards {
+		sh := &r.shards[i]
+		sh.mu.RLock()
+		for s := range sh.streams {
+			entries = append(entries, s.entry())
+		}
+		sh.mu.RUnlock()
 	}
-	r.streamMu.RUnlock()
 
 	slices.SortFunc(entries, func(a, b StreamEntry) int {
 		if c := cmp.Compare(a.Auth, b.Auth); c != 0 {

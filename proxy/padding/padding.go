@@ -3,9 +3,8 @@ package padding
 import (
 	"anytls/util"
 	"crypto/md5"
-	"crypto/rand"
 	"fmt"
-	"math/big"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 
@@ -24,8 +23,15 @@ var defaultPaddingScheme = []byte(`stop=8
 6=500-1000
 7=500-1000`)
 
+type paddingRule struct {
+	min       int
+	span      int // max - min; 0 means fixed value min
+	checkMark bool
+}
+
 type PaddingFactory struct {
 	scheme    util.StringMap
+	rules     [][]paddingRule // pre-parsed rules indexed by pkt (0..Stop-1)
 	RawScheme []byte
 	Stop      uint32
 	Md5       string
@@ -54,43 +60,90 @@ func NewPaddingFactory(rawScheme []byte) *PaddingFactory {
 	if len(scheme) == 0 {
 		return nil
 	}
-	if stop, err := strconv.Atoi(scheme["stop"]); err == nil {
+	if stop, err := strconv.Atoi(scheme["stop"]); err == nil && stop >= 0 {
 		p.Stop = uint32(stop)
 	} else {
 		return nil
 	}
 	p.scheme = scheme
+	if p.Stop > 0 {
+		p.rules = make([][]paddingRule, p.Stop)
+		for pkt := uint32(0); pkt < p.Stop; pkt++ {
+			s, ok := scheme[strconv.Itoa(int(pkt))]
+			if !ok {
+				continue
+			}
+			var pktRules []paddingRule
+			for sRange := range strings.SplitSeq(s, ",") {
+				if sRange == "c" {
+					pktRules = append(pktRules, paddingRule{checkMark: true})
+					continue
+				}
+				loStr, hiStr, ok := strings.Cut(sRange, "-")
+				if !ok || strings.Contains(hiStr, "-") {
+					continue
+				}
+				lo, err := strconv.ParseInt(loStr, 10, 64)
+				if err != nil {
+					continue
+				}
+				hi, err := strconv.ParseInt(hiStr, 10, 64)
+				if err != nil {
+					continue
+				}
+				if lo > hi {
+					lo, hi = hi, lo
+				}
+				if lo <= 0 || hi <= 0 {
+					continue
+				}
+				pktRules = append(pktRules, paddingRule{
+					min:  int(lo),
+					span: int(hi - lo),
+				})
+			}
+			p.rules[pkt] = pktRules
+		}
+	}
 	return p
 }
 
-func (p *PaddingFactory) GenerateRecordPayloadSizes(pkt uint32) (pktSizes []int) {
-	if s, ok := p.scheme[strconv.Itoa(int(pkt))]; ok {
-		sRanges := strings.Split(s, ",")
-		for _, sRange := range sRanges {
-			sRangeMinMax := strings.Split(sRange, "-")
-			if len(sRangeMinMax) == 2 {
-				_min, err := strconv.ParseInt(sRangeMinMax[0], 10, 64)
-				if err != nil {
-					continue
-				}
-				_max, err := strconv.ParseInt(sRangeMinMax[1], 10, 64)
-				if err != nil {
-					continue
-				}
-				_min, _max = min(_min, _max), max(_min, _max)
-				if _min <= 0 || _max <= 0 {
-					continue
-				}
-				if _min == _max {
-					pktSizes = append(pktSizes, int(_min))
-				} else {
-					i, _ := rand.Int(rand.Reader, big.NewInt(_max-_min))
-					pktSizes = append(pktSizes, int(i.Int64()+_min))
-				}
-			} else if sRange == "c" {
-				pktSizes = append(pktSizes, CheckMark)
-			}
+// AppendRecordPayloadSizes appends the generated record payload sizes for pkt
+// onto dst, allowing callers to reuse a stack or scratch slice with zero allocations.
+func (p *PaddingFactory) AppendRecordPayloadSizes(dst []int, pkt uint32) []int {
+	if pkt >= uint32(len(p.rules)) {
+		return dst
+	}
+	rules := p.rules[pkt]
+	for _, r := range rules {
+		if r.checkMark {
+			dst = append(dst, CheckMark)
+		} else if r.span == 0 {
+			dst = append(dst, r.min)
+		} else {
+			dst = append(dst, r.min+rand.IntN(r.span))
 		}
 	}
-	return
+	return dst
+}
+
+func (p *PaddingFactory) GenerateRecordPayloadSizes(pkt uint32) []int {
+	if pkt >= uint32(len(p.rules)) {
+		return nil
+	}
+	rules := p.rules[pkt]
+	if len(rules) == 0 {
+		return nil
+	}
+	pktSizes := make([]int, len(rules))
+	for i, r := range rules {
+		if r.checkMark {
+			pktSizes[i] = CheckMark
+		} else if r.span == 0 {
+			pktSizes[i] = r.min
+		} else {
+			pktSizes[i] = r.min + rand.IntN(r.span)
+		}
+	}
+	return pktSizes
 }

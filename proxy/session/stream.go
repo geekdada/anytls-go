@@ -6,26 +6,38 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/sagernet/sing/common/atomic"
+	"github.com/sagernet/sing/common/buf"
 )
 
-// Stream implements net.Conn
+var (
+	errStreamClosed = net.ErrClosed
+	errStreamPipe   = io.ErrClosedPipe
+	errStreamEOF    = io.EOF
+)
+
+var streamCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+// Stream implements net.Conn, sing's ExtendedConn, FrontHeadroom, and io.WriterTo.
 type Stream struct {
 	id uint32
 
 	sess *Session
 
-	pipeR         *pipe.PipeReader
-	pipeW         *pipe.PipeWriter
+	rb            recvBuffer
 	writeDeadline pipe.PipeDeadline
 
-	dieOnce sync.Once
-	dieHook func()
-	dieErr  atomic.TypedValue[error]
-
-	reportOnce sync.Once
+	closed   atomic.Bool
+	dieHook  func()
+	dieErr   atomic.Pointer[error]
+	reported atomic.Bool
 
 	// Counter, when non-nil, receives this stream's own Tx/Rx byte counts
 	// (in addition to the session-wide Session.Identity). The server sets it
@@ -41,21 +53,30 @@ type Stream struct {
 	CountIdentity bool
 }
 
+// ID returns the stream's per-session identifier.
+func (s *Stream) ID() uint32 { return s.id }
+
+// FrontHeadroom lets sing's bufio.Copy reserve 7 bytes ahead of the payload so
+// WriteBuffer can prepend the AnyTLS frame header in place with zero copy.
+func (s *Stream) FrontHeadroom() int { return headerOverHeadSize }
+
 // newStream initiates a Stream struct
 func newStream(id uint32, sess *Session) *Stream {
-	s := new(Stream)
-	s.id = id
-	s.sess = sess
-	s.pipeR, s.pipeW = pipe.Pipe()
-	s.writeDeadline = pipe.MakePipeDeadline()
+	s := &Stream{
+		id:   id,
+		sess: sess,
+	}
+	s.rb.init()
 	return s
 }
 
 // Read implements net.Conn
 func (s *Stream) Read(b []byte) (n int, err error) {
-	n, err = s.pipeR.Read(b)
-	if dieErr := s.dieErr.Load(); n == 0 && dieErr != nil {
-		err = dieErr
+	n, err = s.rb.Read(b)
+	if n == 0 && err != os.ErrDeadlineExceeded {
+		if p := s.dieErr.Load(); p != nil {
+			err = *p
+		}
 	}
 	if n > 0 {
 		// Server-side accounting: reading a stream yields the payload the client
@@ -71,15 +92,58 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 	return
 }
 
+// ReadBuffer implements sing's network.ExtendedReader.
+func (s *Stream) ReadBuffer(buffer *buf.Buffer) error {
+	n, err := s.Read(buffer.FreeBytes())
+	buffer.Truncate(n)
+	if n > 0 && err == io.EOF {
+		return nil
+	}
+	return err
+}
+
+// WriteTo implements io.WriterTo so io.Copy(dst, stream) avoids small 8 KiB
+// buffers (e.g. io.Discard) and per-call 32 KiB allocations.
+func (s *Stream) WriteTo(w io.Writer) (int64, error) {
+	bp := streamCopyBufPool.Get().(*[]byte)
+	tmp := *bp
+	defer streamCopyBufPool.Put(bp)
+
+	var total int64
+	for {
+		nr, er := s.Read(tmp)
+		if nr > 0 {
+			nw, ew := w.Write(tmp[:nr])
+			if nw > 0 {
+				total += int64(nw)
+			}
+			if ew != nil {
+				return total, ew
+			}
+			if nr != nw {
+				return total, io.ErrShortWrite
+			}
+		}
+		if er != nil {
+			if er == io.EOF {
+				return total, nil
+			}
+			return total, er
+		}
+	}
+}
+
 // Write implements net.Conn
 func (s *Stream) Write(b []byte) (n int, err error) {
-	select {
-	case <-s.writeDeadline.Wait():
-		return 0, os.ErrDeadlineExceeded
-	default:
+	if s.writeDeadline.HasDeadline() {
+		select {
+		case <-s.writeDeadline.Wait():
+			return 0, os.ErrDeadlineExceeded
+		default:
+		}
 	}
-	if dieErr := s.dieErr.Load(); dieErr != nil {
-		return 0, dieErr
+	if p := s.dieErr.Load(); p != nil {
+		return 0, *p
 	}
 	n, err = s.sess.writeDataFrame(s.id, b)
 	if n > 0 {
@@ -96,48 +160,97 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 	return
 }
 
-// Close implements net.Conn
-func (s *Stream) Close() error {
-	return s.closeWithError(io.ErrClosedPipe)
+// WriteBuffer implements sing's network.ExtendedWriter. Always releases buffer.
+func (s *Stream) WriteBuffer(buffer *buf.Buffer) error {
+	defer buffer.Release()
+	if s.writeDeadline.HasDeadline() {
+		select {
+		case <-s.writeDeadline.Wait():
+			return os.ErrDeadlineExceeded
+		default:
+		}
+	}
+	if p := s.dieErr.Load(); p != nil {
+		return *p
+	}
+	dataLen := buffer.Len()
+	if dataLen == 0 {
+		return nil
+	}
+	_, err := s.sess.writeDataBuffer(s.id, buffer)
+	if err == nil {
+		if tc := s.sess.Identity; tc != nil && s.CountIdentity {
+			tc.AddRx(int64(dataLen))
+		}
+		if tc := s.Counter; tc != nil {
+			tc.AddRx(int64(dataLen))
+		}
+	}
+	return err
 }
 
-// closeLocally only closes Stream and don't notify remote peer
+// Close implements net.Conn
+func (s *Stream) Close() error {
+	return s.closeWithErrorPtr(&errStreamPipe)
+}
+
+func (s *Stream) runDieHooks() {
+	if s.dieHook != nil {
+		s.dieHook()
+		s.dieHook = nil
+	}
+	if s.sess.onStreamClose != nil {
+		s.sess.onStreamClose(s)
+	}
+}
+
+// closeLocally closes the stream on remote cmdFIN without replying with cmdFIN.
+// Any already-buffered inbound bytes remain readable until drained, then Read
+// returns io.EOF.
 func (s *Stream) closeLocally() {
-	var once bool
-	s.dieOnce.Do(func() {
-		s.dieErr.Store(net.ErrClosed)
-		s.pipeR.Close()
-		once = true
-	})
-	if once {
-		if s.dieHook != nil {
-			s.dieHook()
-			s.dieHook = nil
-		}
+	if s.closed.CompareAndSwap(false, true) {
+		s.dieErr.Store(&errStreamEOF)
+		s.rb.closeWrite(io.EOF)
+		s.runDieHooks()
+	}
+}
+
+// closeSessionClosed is called when the parent Session closes.
+func (s *Stream) closeSessionClosed() {
+	if s.closed.CompareAndSwap(false, true) {
+		s.dieErr.Store(&errStreamClosed)
+		s.rb.closeWrite(net.ErrClosed)
+		s.runDieHooks()
 	}
 }
 
 func (s *Stream) closeWithError(err error) error {
-	var once bool
-	s.dieOnce.Do(func() {
-		s.dieErr.Store(err)
-		s.pipeR.Close()
-		once = true
-	})
-	if once {
-		err := s.sess.streamClosed(s.id)
-		if s.dieHook != nil {
-			s.dieHook()
-			s.dieHook = nil
-		}
-		return err
-	} else {
-		return s.dieErr.Load()
+	if err == io.ErrClosedPipe {
+		return s.closeWithErrorPtr(&errStreamPipe)
 	}
+	e := err
+	return s.closeWithErrorPtr(&e)
+}
+
+func (s *Stream) closeWithErrorPtr(ep *error) error {
+	if s.closed.CompareAndSwap(false, true) {
+		s.dieErr.Store(ep)
+		s.rb.closeRead(*ep)
+		cerr := s.sess.streamClosed(s.id)
+		s.runDieHooks()
+		return cerr
+	}
+	// Ensure any remaining unread buffer is released even if closeLocally ran first.
+	s.rb.closeRead(*ep)
+	if p := s.dieErr.Load(); p != nil {
+		return *p
+	}
+	return *ep
 }
 
 func (s *Stream) SetReadDeadline(t time.Time) error {
-	return s.pipeR.SetReadDeadline(t)
+	s.rb.setReadDeadline(t)
+	return nil
 }
 
 func (s *Stream) SetWriteDeadline(t time.Time) error {
@@ -172,11 +285,7 @@ func (s *Stream) RemoteAddr() net.Addr {
 
 // HandshakeFailure should be called when Server fail to create outbound proxy
 func (s *Stream) HandshakeFailure(err error) error {
-	var once bool
-	s.reportOnce.Do(func() {
-		once = true
-	})
-	if once && err != nil && s.sess.peerVersion.Load() >= 2 {
+	if s.reported.CompareAndSwap(false, true) && err != nil && s.sess.peerVersion.Load() >= 2 {
 		f := newFrame(cmdSYNACK, s.id)
 		f.data = []byte(err.Error())
 		if _, err := s.sess.writeControlFrame(f); err != nil {
@@ -188,11 +297,7 @@ func (s *Stream) HandshakeFailure(err error) error {
 
 // HandshakeSuccess should be called when Server success to create outbound proxy
 func (s *Stream) HandshakeSuccess() error {
-	var once bool
-	s.reportOnce.Do(func() {
-		once = true
-	})
-	if once && s.sess.peerVersion.Load() >= 2 {
+	if s.reported.CompareAndSwap(false, true) && s.sess.peerVersion.Load() >= 2 {
 		if _, err := s.sess.writeControlFrame(newFrame(cmdSYNACK, s.id)); err != nil {
 			return err
 		}
