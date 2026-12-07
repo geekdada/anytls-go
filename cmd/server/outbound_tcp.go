@@ -7,13 +7,17 @@ import (
 	"anytls/stats"
 	"context"
 	"errors"
+	"io"
 	"net"
+	"sync"
 	"time"
 
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/task"
 	"github.com/sagernet/sing/common/uot"
 	"github.com/sirupsen/logrus"
 )
@@ -23,6 +27,40 @@ var (
 	errClientResolveFailed = errors.New("resolve failed")
 	errClientDialFailed    = errors.New("dial failed")
 )
+
+var outboundCopyBufPool = sync.Pool{
+	New: func() any {
+		// Fits cleanly within uint16 max frame payload (65535) while cutting
+		// read/write syscalls in half compared to 32 KiB chunks.
+		b := make([]byte, 64*1024-16)
+		return &b
+	},
+}
+
+func copyPooled(dst io.Writer, src io.Reader) error {
+	bp := outboundCopyBufPool.Get().(*[]byte)
+	buf := *bp
+	defer outboundCopyBufPool.Put(bp)
+
+	for {
+		nr, er := src.Read(buf)
+		if nr > 0 {
+			nw, ew := dst.Write(buf[:nr])
+			if ew != nil {
+				return ew
+			}
+			if nr != nw {
+				return io.ErrShortWrite
+			}
+		}
+		if er != nil {
+			if er == io.EOF {
+				return nil
+			}
+			return er
+		}
+	}
+}
 
 // clientError maps an outbound failure to the message sent back to the client.
 // The full error goes to the server log only, because it can name the
@@ -54,13 +92,31 @@ func proxyOutboundTCP(ctx context.Context, conn net.Conn, destination M.Socksadd
 
 	err = N.ReportHandshakeSuccess(conn)
 	if err != nil {
+		c.Close()
 		return err
 	}
 	if st != nil {
 		st.SetState(stats.StreamStateEstablished)
 	}
 
-	return bufio.CopyConn(ctx, conn, c)
+	var group task.Group
+	group.Append("upload", func(ctx context.Context) error {
+		err := copyPooled(c, conn)
+		if err == nil {
+			N.CloseWrite(c)
+		} else {
+			common.Close(c)
+		}
+		return err
+	})
+	group.Append("download", func(ctx context.Context) error {
+		defer common.Close(conn)
+		return copyPooled(conn, c)
+	})
+	group.Cleanup(func() {
+		common.Close(conn, c)
+	})
+	return group.Run(ctx)
 }
 
 // proxyOutboundUoT relays a UoT stream. A non-nil counter receives the UDP

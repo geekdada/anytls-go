@@ -89,7 +89,7 @@ func main() {
 		if err != nil {
 			return nil, err
 		}
-		conn = tls.Client(conn, tlsConfig)
+		conn = tls.Client(proxy.NewBufferedConn(conn), tlsConfig)
 		return conn, nil
 	}, *minIdleSession, *disableReuse)
 
@@ -106,15 +106,23 @@ func main() {
 // verification a man in the middle can capture the auth credential, which is a
 // fixed sha256 of the password and can be replayed.
 func newTLSConfig(serverAddr, sni string, insecure bool) *tls.Config {
+	cache := tls.NewLRUClientSessionCache(64)
 	if insecure {
 		if sni == "" {
 			// An IP literal ServerName makes Go omit the SNI extension.
 			sni = "127.0.0.1"
 		}
-		return &tls.Config{ServerName: sni, InsecureSkipVerify: true}
+		return &tls.Config{
+			ServerName:         sni,
+			InsecureSkipVerify: true,
+			ClientSessionCache: cache,
+		}
 	}
 	if sni == "" {
 		sni, _, _ = net.SplitHostPort(serverAddr)
 	}
-	return &tls.Config{ServerName: sni}
+	return &tls.Config{
+		ServerName:         sni,
+		ClientSessionCache: cache,
+	}
 }

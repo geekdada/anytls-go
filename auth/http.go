@@ -46,6 +46,7 @@ func NewHTTPAuthenticator(url string, insecure bool) *HTTPAuthenticator {
 	// as hysteria 2 does.
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: insecure}
+	tr.MaxIdleConns = maxIdleBackendConns * 2
 	tr.MaxIdleConnsPerHost = maxIdleBackendConns
 	return &HTTPAuthenticator{
 		url: url,
@@ -85,6 +86,9 @@ func (h *HTTPAuthenticator) Authenticate(addr, authBlob string, tx int64) (strin
 	if err := json.NewDecoder(resp.Body).Decode(&ar); err != nil {
 		return "", false, fmt.Errorf("decode auth response: %w", err)
 	}
+	// Drain any trailing bytes (e.g. newline) so HTTP/1.1 keep-alive connections
+	// are always returned cleanly to the transport pool.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	// Match hysteria 2: the backend's "ok" is authoritative and the id is passed
 	// through verbatim (an empty id is admitted and simply buckets stats under
 	// the empty key, exactly as upstream does).

@@ -6,13 +6,11 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"os"
 	"sync"
 	"time"
 
-	"github.com/chen3feng/stl4go"
 	"github.com/sagernet/sing/common/atomic"
 	"github.com/sirupsen/logrus"
 )
@@ -28,7 +26,9 @@ type Client struct {
 
 	sessionCounter atomic.Uint64
 
-	idleSession     *stl4go.SkipList[uint64, *Session]
+	// idleSessions is kept sorted ascending by Session.seq so popping the
+	// newest session (highest seq) is O(1) with zero allocations.
+	idleSessions    []*Session
 	idleSessionLock sync.Mutex
 
 	sessions     map[uint64]*Session
@@ -60,7 +60,6 @@ func NewClient(ctx context.Context, dialOut util.DialOutFunc,
 		c.idleSessionTimeout = time.Second * 30
 	}
 	c.die, c.dieCancel = context.WithCancel(ctx)
-	c.idleSession = stl4go.NewSkipList[uint64, *Session]()
 	if !c.disableReuse {
 		util.StartRoutine(c.die, idleSessionCheckInterval, c.idleCleanup)
 	}
@@ -106,46 +105,79 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 		logrus.Infoln("cumulative session:", s, "cumulative stream:", cn, "avg:", float64(cn)/float64(s))
 	}
 
-	stream.dieHook = func() {
-		// If Session is not closed, put this Stream to pool
-		if !session.IsClosed() {
-			if c.disableReuse {
-				session.Close()
-				return
-			}
-
-			if clientDebugSessionPool {
-				logrus.Infoln("put session:", session.seq, stream.id)
-			}
-			select {
-			case <-c.die.Done():
-				// Now client has been closed
-				session.Close()
-			default:
-				c.idleSessionLock.Lock()
-				session.idleSince = time.Now()
-				c.idleSession.Insert(math.MaxUint64-session.seq, session)
-				c.idleSessionLock.Unlock()
-			}
-		} else {
-			if clientDebugSessionPool {
-				logrus.Infoln("discard session stream:", session.seq, stream.id)
-			}
-		}
-	}
-
 	return stream, nil
+}
+
+func (c *Client) onClientStreamClose(session *Session, stream *Stream) {
+	if !session.IsClosed() {
+		if c.disableReuse {
+			session.Close()
+			return
+		}
+		if clientDebugSessionPool {
+			logrus.Infoln("put session:", session.seq, stream.id)
+		}
+		select {
+		case <-c.die.Done():
+			session.Close()
+		default:
+			c.putIdleSession(session)
+		}
+	} else if clientDebugSessionPool {
+		logrus.Infoln("discard session stream:", session.seq, stream.id)
+	}
 }
 
 func (c *Client) getIdleSession() (idle *Session) {
 	c.idleSessionLock.Lock()
-	if !c.idleSession.IsEmpty() {
-		it := c.idleSession.Iterate()
-		idle = it.Value()
-		c.idleSession.Remove(it.Key())
+	if n := len(c.idleSessions); n > 0 {
+		idle = c.idleSessions[n-1]
+		c.idleSessions[n-1] = nil
+		c.idleSessions = c.idleSessions[:n-1]
+		idle.inIdlePool = false
 	}
 	c.idleSessionLock.Unlock()
 	return
+}
+
+func (c *Client) putIdleSession(s *Session) {
+	c.idleSessionLock.Lock()
+	if !s.IsClosed() {
+		s.idleSince = time.Now()
+		if !s.inIdlePool {
+			s.inIdlePool = true
+			// Fast path: s.seq is almost always >= tail (newest session).
+			n := len(c.idleSessions)
+			if n == 0 || c.idleSessions[n-1].seq < s.seq {
+				c.idleSessions = append(c.idleSessions, s)
+			} else {
+				c.idleSessions = append(c.idleSessions, nil)
+				i := n - 1
+				for i >= 0 && c.idleSessions[i].seq > s.seq {
+					c.idleSessions[i+1] = c.idleSessions[i]
+					i--
+				}
+				c.idleSessions[i+1] = s
+			}
+		}
+	}
+	c.idleSessionLock.Unlock()
+}
+
+func (c *Client) removeIdleSession(s *Session) {
+	c.idleSessionLock.Lock()
+	if s.inIdlePool {
+		for i := len(c.idleSessions) - 1; i >= 0; i-- {
+			if c.idleSessions[i] == s {
+				copy(c.idleSessions[i:], c.idleSessions[i+1:])
+				c.idleSessions[len(c.idleSessions)-1] = nil
+				c.idleSessions = c.idleSessions[:len(c.idleSessions)-1]
+				break
+			}
+		}
+		s.inIdlePool = false
+	}
+	c.idleSessionLock.Unlock()
 }
 
 func (c *Client) createSession(ctx context.Context) (*Session, error) {
@@ -154,17 +186,18 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 		return nil, err
 	}
 
-	session := NewClientSession(underlying, &padding.DefaultPaddingFactory)
+	session := NewClientSession(underlying, c.padding)
 	session.seq = c.sessionCounter.Add(1)
+	session.onStreamClose = func(stream *Stream) {
+		c.onClientStreamClose(session, stream)
+	}
 	session.dieHook = func() {
 		if clientDebugSessionPool {
 			logrus.Infoln("session died:", session.seq, session.streamId.Load(), session.pktCounter.Load())
 		}
 
 		if !c.disableReuse {
-			c.idleSessionLock.Lock()
-			c.idleSession.Remove(math.MaxUint64 - session.seq)
-			c.idleSessionLock.Unlock()
+			c.removeIdleSession(session)
 		}
 
 		c.sessionsLock.Lock()
@@ -207,12 +240,13 @@ func (c *Client) idleCleanupExpTime(expTime time.Time) {
 	var sessionToClose []*Session
 
 	c.idleSessionLock.Lock()
-	it := c.idleSession.Iterate()
-	for it.IsNotEnd() {
-		session := it.Value()
-		key := it.Key()
-		it.MoveToNext()
-
+	// Iterate from newest (end) to oldest (start), preserving newest sessions first.
+	keep := c.idleSessions[:0]
+	// First scan backwards to mark which sessions to keep vs close.
+	// We collect kept sessions in reverse then reverse in-place, or mark via a second pass.
+	// Since idleSessions is typically small, mark closed sessions nil in place and compact.
+	for i := len(c.idleSessions) - 1; i >= 0; i-- {
+		session := c.idleSessions[i]
 		if clientDebugSessionPool {
 			logrus.Debugln("check session:", session.seq, expTime, session.idleSince)
 		}
@@ -228,9 +262,17 @@ func (c *Client) idleCleanupExpTime(expTime time.Time) {
 			continue
 		}
 
+		session.inIdlePool = false
 		sessionToClose = append(sessionToClose, session)
-		c.idleSession.Remove(key)
+		c.idleSessions[i] = nil
 	}
+	for _, s := range c.idleSessions {
+		if s != nil {
+			keep = append(keep, s)
+		}
+	}
+	clear(c.idleSessions[len(keep):])
+	c.idleSessions = keep
 	c.idleSessionLock.Unlock()
 
 	for _, session := range sessionToClose {

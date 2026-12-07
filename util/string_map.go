@@ -1,26 +1,46 @@
 package util
 
 import (
-	"strings"
+	"bytes"
 )
 
 type StringMap map[string]string
 
 func (s StringMap) ToBytes() []byte {
-	var lines []string
-	for k, v := range s {
-		lines = append(lines, k+"="+v)
+	if len(s) == 0 {
+		return nil
 	}
-	return []byte(strings.Join(lines, "\n"))
+	total := len(s) - 1 // '\n' separators
+	for k, v := range s {
+		total += len(k) + 1 + len(v)
+	}
+	out := make([]byte, 0, total)
+	first := true
+	for k, v := range s {
+		if !first {
+			out = append(out, '\n')
+		}
+		first = false
+		out = append(out, k...)
+		out = append(out, '=')
+		out = append(out, v...)
+	}
+	return out
 }
 
 func StringMapFromBytes(b []byte) StringMap {
-	var m = make(StringMap)
-	var lines = strings.Split(string(b), "\n")
-	for _, line := range lines {
-		v := strings.SplitN(line, "=", 2)
-		if len(v) == 2 {
-			m[v[0]] = v[1]
+	m := make(StringMap)
+	for len(b) > 0 {
+		var line []byte
+		if idx := bytes.IndexByte(b, '\n'); idx >= 0 {
+			line = b[:idx]
+			b = b[idx+1:]
+		} else {
+			line = b
+			b = nil
+		}
+		if eq := bytes.IndexByte(line, '='); eq >= 0 {
+			m[string(line[:eq])] = string(line[eq+1:])
 		}
 	}
 	return m
