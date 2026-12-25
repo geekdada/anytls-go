@@ -7,6 +7,7 @@ import (
 	"anytls/proxy/session"
 	"anytls/stats"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
@@ -57,14 +58,14 @@ func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
 		return
 	}
 
-	by, err := b.ReadBytes(32)
-	if err != nil {
+	passwordHash, ok := readAuthPacket(b)
+	if !ok {
 		b.Resize(0, n)
 		fallback(ctx, bufio.NewCachedConn(c, b))
 		return
 	}
 	var hexBuf [64]byte
-	hex.Encode(hexBuf[:], by)
+	hex.Encode(hexBuf[:], passwordHash)
 	id, ok, authErr := s.auth.Authenticate(c.RemoteAddr().String(), string(hexBuf[:]), 0)
 	if authErr != nil {
 		logrus.Warnln("auth backend error from", c.RemoteAddr(), ":", authErr)
@@ -73,22 +74,6 @@ func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
 		b.Resize(0, n)
 		fallback(ctx, bufio.NewCachedConn(c, b))
 		return
-	}
-
-	by, err = b.ReadBytes(2)
-	if err != nil {
-		b.Resize(0, n)
-		fallback(ctx, bufio.NewCachedConn(c, b))
-		return
-	}
-	paddingLen := binary.BigEndian.Uint16(by)
-	if paddingLen > 0 {
-		_, err = b.ReadBytes(int(paddingLen))
-		if err != nil {
-			b.Resize(0, n)
-			fallback(ctx, bufio.NewCachedConn(c, b))
-			return
-		}
 	}
 
 	_ = tlsConn.SetDeadline(time.Time{})
@@ -164,6 +149,25 @@ func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
 // legacy v1) rather than a real TCP destination.
 func isUoT(destination M.Socksaddr) bool {
 	return destination.Fqdn == uot.MagicAddress || destination.Fqdn == uot.LegacyMagicAddress
+}
+
+// readAuthPacket consumes sha256(password), the padding0 length and padding0.
+// The protocol sends them in one packet, so a first packet too short for its
+// declared padding is not AnyTLS. Checking this before authentication keeps
+// most port scans away from the auth backend.
+func readAuthPacket(b *buf.Buffer) (passwordHash []byte, ok bool) {
+	passwordHash, err := b.ReadBytes(sha256.Size)
+	if err != nil {
+		return nil, false
+	}
+	paddingLen, err := b.ReadBytes(2)
+	if err != nil {
+		return nil, false
+	}
+	if _, err = b.ReadBytes(int(binary.BigEndian.Uint16(paddingLen))); err != nil {
+		return nil, false
+	}
+	return passwordHash, true
 }
 
 func fallback(ctx context.Context, c net.Conn) {
