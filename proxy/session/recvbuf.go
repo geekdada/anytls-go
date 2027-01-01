@@ -34,9 +34,8 @@ func tierForSize(need int) int {
 	}
 }
 
-func getRecvBuf(need int) (*[]byte, int) {
-	idx := tierForSize(need)
-	return recvPools[idx].Get().(*[]byte), idx
+func getRecvBuf(idx int) *[]byte {
+	return recvPools[idx].Get().(*[]byte)
 }
 
 func putRecvBuf(bp *[]byte, idx int) {
@@ -56,6 +55,8 @@ type recvBuffer struct {
 	bufPtr       *[]byte
 	buf          []byte
 	bufTier      int
+	peak         int // most bytes held since buf was taken from the pool
+	nextTier     int // smallest tier to take next, see releaseIdleLocked
 	r, w, n      int
 	writeClosed  bool // remote sent cmdFIN or session closed (buffered bytes remain readable)
 	readClosed   bool // local stream closed (discard any further writes, release buf)
@@ -121,6 +122,24 @@ func (rb *recvBuffer) releaseBufLocked() {
 	}
 }
 
+// releaseIdleLocked returns the drained buffer before the reader blocks, so an
+// idle stream holds no memory. The next buffer starts at the tier this one
+// needed, because a bulk transfer drains often and regrowing copies every time.
+func (rb *recvBuffer) releaseIdleLocked() {
+	if rb.bufPtr == nil {
+		return
+	}
+	rb.nextTier = tierForSize(rb.peak)
+	rb.releaseBufLocked()
+}
+
+func (rb *recvBuffer) takeBufLocked(need int) {
+	rb.bufTier = max(tierForSize(need), rb.nextTier)
+	rb.bufPtr = getRecvBuf(rb.bufTier)
+	rb.buf = *rb.bufPtr
+	rb.r, rb.w, rb.n, rb.peak = 0, 0, 0, 0
+}
+
 func (rb *recvBuffer) stopTimerLocked() {
 	rb.deadlineGen++
 	if rb.deadlineTimer != nil {
@@ -131,7 +150,8 @@ func (rb *recvBuffer) stopTimerLocked() {
 
 // growLocked grows rb.buf to a tier large enough for need bytes (capped at recvTier3).
 func (rb *recvBuffer) growLocked(need int) {
-	newPtr, newTier := getRecvBuf(need)
+	newTier := tierForSize(need)
+	newPtr := getRecvBuf(newTier)
 	newBuf := *newPtr
 	if rb.n > 0 {
 		first := len(rb.buf) - rb.r
@@ -168,11 +188,7 @@ func (rb *recvBuffer) Write(p []byte) (int, error) {
 		}
 		rem := len(p) - written
 		if rb.buf == nil {
-			rb.bufPtr, rb.bufTier = getRecvBuf(rem)
-			rb.buf = *rb.bufPtr
-			rb.r = 0
-			rb.w = 0
-			rb.n = 0
+			rb.takeBufLocked(rem)
 		} else if len(rb.buf)-rb.n < rem && len(rb.buf) < recvTier3 {
 			rb.growLocked(rb.n + rem)
 		}
@@ -202,6 +218,7 @@ func (rb *recvBuffer) Write(p []byte) (int, error) {
 			rb.w -= len(rb.buf)
 		}
 		rb.n += toCopy
+		rb.peak = max(rb.peak, rb.n)
 		written += toCopy
 		if rb.readWaiting > 0 {
 			rb.readCond.Signal()
@@ -269,6 +286,7 @@ func (rb *recvBuffer) Read(p []byte) (int, error) {
 			return 0, err
 		}
 
+		rb.releaseIdleLocked()
 		rb.readWaiting++
 		rb.readCond.Wait()
 		rb.readWaiting--
