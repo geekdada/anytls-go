@@ -61,6 +61,6 @@ The module path is `anytls` (see `go.mod`); internal imports are `anytls/...`. D
 
 - Logging is logrus. `[BUG]` + stack traces guard goroutine entry points (`recvLoop`, `onNewStream`, connection handlers) — keep panics from killing the process.
 - Buffers come from `github.com/sagernet/sing/common/buf` (`buf.Get`/`buf.Put` pooling) — release what you get.
-- An idle session or stream must hold no pooled buffer. `recvLoop`, `writeLoop`, `recvBuffer` and `proxy.BufferedConn` return theirs before they block, because pooled sessions stay open between streams. The relay copy buffers (`copyPooled`) are the exception: each direction keeps one for the life of the stream.
+- An idle session or stream must hold no pooled buffer. `recvLoop`, `writeLoop`, `recvBuffer` and `proxy.BufferedConn` return theirs before they block, because pooled sessions stay open between streams. There are two exceptions. The relay copy buffers (`copyPooled`) stay with each direction for the life of the stream. `proxy.BufferedConn` keeps its 64 KiB read-ahead buffer while idle if the last read exactly filled the caller's slice, because it cannot tell that no more data is coming.
 - `Session.Close` and `Stream.close*` use `sync.Once` (`dieOnce`) and a `die` channel; follow that pattern for any new teardown so close stays idempotent.
 - When touching the wire format, update `docs/protocol.md` and bump `util.ProgramVersionName`.

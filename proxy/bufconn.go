@@ -28,7 +28,8 @@ var connWriteBufPool = sync.Pool{
 // drastically cut kernel read/write syscalls:
 //   - Reads borrow a pooled read-ahead buffer while data keeps arriving, so
 //     crypto/tls pulls multiple TLS records per syscall. An idle connection
-//     waits in the caller's slice and holds no buffer.
+//     waits in the caller's slice and holds no buffer, except in the rare case
+//     described at readAhead.
 //   - Writes pass straight through by default (preserving TLS handshakes and
 //     AnyTLS padding record boundaries), and batch multiple encrypted TLS
 //     records into a single write syscall while corked via Cork()/Flush().
@@ -40,7 +41,9 @@ type BufferedConn struct {
 	r, w    int
 	readErr error // returned once rbuf is drained
 	// readAhead is set when the last read filled its slice, which means the
-	// kernel probably has more data ready.
+	// kernel probably has more data ready. If the data ended exactly there, the
+	// next read waits with a borrowed buffer until more data arrives. This is
+	// rare, and ruling it out would take a non-blocking read on the raw socket.
 	readAhead bool
 
 	corked bool
