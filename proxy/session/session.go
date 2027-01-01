@@ -34,6 +34,10 @@ const maxServerStreams = 1024
 // maxFramePayload is the largest payload the 16-bit frame length can carry.
 const maxFramePayload = math.MaxUint16
 
+// synAckTimeout is how long a v2 client waits for SYNACK before it closes the
+// session as stuck. It is a variable so tests can shorten it.
+var synAckTimeout = 3 * time.Second
+
 const (
 	sessionReadBufSize = 64*1024 + headerOverHeadSize // fits any max uint16 frame + 7-byte header contiguously
 	writeBufInitCap    = 64 * 1024
@@ -55,17 +59,27 @@ var sessionWriteBufPool = sync.Pool{
 	},
 }
 
+// writeBufHeaderPool recycles the slice headers that carry write buffers in
+// sessionWriteBufPool. Without it every putWriteBuf allocates a header.
+var writeBufHeaderPool = sync.Pool{
+	New: func() any { return new([]byte) },
+}
+
 func getWriteBuf() []byte {
 	bp := sessionWriteBufPool.Get().(*[]byte)
-	return (*bp)[:0]
+	b := (*bp)[:0]
+	*bp = nil
+	writeBufHeaderPool.Put(bp)
+	return b
 }
 
 func putWriteBuf(b []byte) {
 	if b == nil || cap(b) < writeBufInitCap || cap(b) > writeBufPoolMaxCap {
 		return
 	}
-	b = b[:0]
-	sessionWriteBufPool.Put(&b)
+	bp := writeBufHeaderPool.Get().(*[]byte)
+	*bp = b[:0]
+	sessionWriteBufPool.Put(bp)
 }
 
 // corkable is optionally implemented by a buffered TCP wrapper beneath tls.Conn.
@@ -303,18 +317,19 @@ func (s *Session) armSynTimer() {
 	s.synDoneLock.Lock()
 	s.synGen++
 	gen := s.synGen
-	if s.synTimer == nil {
-		s.synTimer = time.AfterFunc(time.Second*3, func() {
-			s.synDoneLock.Lock()
-			match := s.synGen == gen
-			s.synDoneLock.Unlock()
-			if match {
-				s.Close()
-			}
-		})
-	} else {
-		s.synTimer.Reset(time.Second * 3)
+	if s.synTimer != nil {
+		s.synTimer.Stop()
 	}
+	// The callback captures gen, so every arm needs a new timer. A reused timer
+	// would compare against the first generation and never fire again.
+	s.synTimer = time.AfterFunc(synAckTimeout, func() {
+		s.synDoneLock.Lock()
+		match := s.synGen == gen
+		s.synDoneLock.Unlock()
+		if match {
+			s.Close()
+		}
+	})
 	s.synDoneLock.Unlock()
 }
 
@@ -340,7 +355,11 @@ func (s *Session) recvLoop() error {
 	var readConn io.Reader = s.conn
 	bp := sessionReadBufPool.Get().(*[]byte)
 	readBuf := *bp
-	defer sessionReadBufPool.Put(bp)
+	defer func() {
+		if bp != nil {
+			sessionReadBufPool.Put(bp)
+		}
+	}()
 
 	var r, w int
 	if cr, ok := s.conn.(N.CachedReader); ok {
@@ -394,6 +413,23 @@ func (s *Session) recvLoop() error {
 		return nil
 	}
 
+	// waitData blocks for the next bytes with only a header-sized buffer, so an
+	// idle session does not hold a pooled one. Call it only when readBuf is
+	// drained.
+	idleBuf := make([]byte, headerOverHeadSize)
+	waitData := func() error {
+		sessionReadBufPool.Put(bp)
+		bp = nil // a panic in Read must not return the buffer twice
+		n, err := readConn.Read(idleBuf)
+		bp = sessionReadBufPool.Get().(*[]byte)
+		readBuf = *bp
+		r, w = 0, copy(readBuf, idleBuf[:n])
+		if n == headerOverHeadSize {
+			return nil
+		}
+		return err
+	}
+
 	var receivedSettingsFromClient bool
 	var lastSID uint32
 	var lastStream *Stream
@@ -401,6 +437,11 @@ func (s *Session) recvLoop() error {
 	for {
 		if s.dieFlag.Load() {
 			return io.ErrClosedPipe
+		}
+		if r == w {
+			if err := waitData(); err != nil {
+				return err
+			}
 		}
 		if w-r < headerOverHeadSize {
 			if err := ensure(headerOverHeadSize); err != nil {
@@ -832,22 +873,29 @@ func (s *Session) enqueueRawFrame(encodedFrame []byte, isCtrl, syncFlush bool) e
 	return nil
 }
 
+// releaseWriteBufsLocked returns both write buffers to the pool. The caller
+// holds writeMu, and no queued bytes may be left to send.
+func (s *Session) releaseWriteBufsLocked() {
+	putWriteBuf(s.flushBuf)
+	s.flushBuf = nil
+	putWriteBuf(s.writeBuf)
+	s.writeBuf = nil
+}
+
 func (s *Session) writeLoop() {
 	defer func() {
 		if r := recover(); r != nil {
 			logrus.Errorln("[BUG]", r, string(debug.Stack()))
 		}
 		s.writeMu.Lock()
-		putWriteBuf(s.flushBuf)
-		s.flushBuf = nil
-		putWriteBuf(s.writeBuf)
-		s.writeBuf = nil
+		s.releaseWriteBufsLocked()
 		s.writeMu.Unlock()
 	}()
 
 	for {
 		s.writeMu.Lock()
 		for len(s.writeBuf) == 0 && !s.dieFlag.Load() {
+			s.releaseWriteBufsLocked()
 			s.writeSleeping = true
 			s.writeCond.Wait()
 		}
@@ -858,12 +906,8 @@ func (s *Session) writeLoop() {
 		}
 
 		batch := s.writeBuf
-		if s.flushBuf != nil {
-			s.writeBuf = s.flushBuf[:0]
-			s.flushBuf = nil
-		} else {
-			s.writeBuf = getWriteBuf()
-		}
+		s.writeBuf = s.flushBuf // nil makes the next enqueue take a pooled buffer
+		s.flushBuf = nil
 		hasCtrl := s.writeHasCtrl
 		s.writeHasCtrl = false
 		if s.writeWaiters > 0 {

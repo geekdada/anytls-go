@@ -66,7 +66,14 @@ func (c *myClient) NewConnection(ctx context.Context, conn net.Conn, metadata M.
 	}
 	defer proxyC.Close()
 
-	return bufio.CopyConn(ctx, conn, proxyC)
+	return bufio.CopyConn(ctx, fullCloseConn{conn}, proxyC)
+}
+
+// fullCloseConn hides CloseWrite, so CopyConn closes the local connection when
+// the stream ends. cmdFIN closes both directions. With only a half-close, an
+// application that keeps its socket open would block the upload forever.
+type fullCloseConn struct {
+	net.Conn
 }
 
 func (c *myClient) NewPacketConnection(ctx context.Context, conn network.PacketConn, metadata M.Metadata) error {

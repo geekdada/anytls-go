@@ -1,15 +1,21 @@
 package proxy
 
 import (
-	"bufio"
 	"net"
 	"sync"
 )
 
 const (
-	connReadBufSize  = 128 * 1024
+	connReadBufSize  = 64 * 1024
 	connWriteBufSize = 256 * 1024
 )
+
+var connReadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, connReadBufSize)
+		return &b
+	},
+}
 
 var connWriteBufPool = sync.Pool{
 	New: func() any {
@@ -20,14 +26,25 @@ var connWriteBufPool = sync.Pool{
 
 // BufferedConn wraps a raw TCP net.Conn beneath tls.Client / tls.Server to
 // drastically cut kernel read/write syscalls:
-//   - Reads use a 64 KiB read-ahead buffer so crypto/tls pulls multiple TLS
-//     records per syscall instead of issuing 2 syscalls per record.
+//   - Reads borrow a pooled read-ahead buffer while data keeps arriving, so
+//     crypto/tls pulls multiple TLS records per syscall. An idle connection
+//     waits in the caller's slice and holds no buffer, except in the rare case
+//     described at readAhead.
 //   - Writes pass straight through by default (preserving TLS handshakes and
 //     AnyTLS padding record boundaries), and batch multiple encrypted TLS
 //     records into a single write syscall while corked via Cork()/Flush().
 type BufferedConn struct {
 	net.Conn
-	br *bufio.Reader
+
+	// rbuf is set only while it holds unread bytes, in rbuf[r:w].
+	rbuf    *[]byte
+	r, w    int
+	readErr error // returned once rbuf is drained
+	// readAhead is set when the last read filled its slice, which means the
+	// kernel probably has more data ready. If the data ended exactly there, the
+	// next read waits with a borrowed buffer until more data arrives. This is
+	// rare, and ruling it out would take a non-blocking read on the raw socket.
+	readAhead bool
 
 	corked bool
 	wbuf   *[]byte
@@ -35,14 +52,47 @@ type BufferedConn struct {
 
 // NewBufferedConn wraps conn with read-ahead buffering and optional write corking.
 func NewBufferedConn(conn net.Conn) *BufferedConn {
-	return &BufferedConn{
-		Conn: conn,
-		br:   bufio.NewReaderSize(conn, connReadBufSize),
-	}
+	return &BufferedConn{Conn: conn}
 }
 
 func (c *BufferedConn) Read(p []byte) (int, error) {
-	return c.br.Read(p)
+	if c.rbuf == nil {
+		if err := c.readErr; err != nil {
+			c.readErr = nil
+			return 0, err
+		}
+		if !c.readAhead || len(p) >= connReadBufSize {
+			return c.readConn(p)
+		}
+		if err := c.fill(); err != nil || c.rbuf == nil {
+			return 0, err
+		}
+	}
+	n := copy(p, (*c.rbuf)[c.r:c.w])
+	c.r += n
+	if c.r == c.w {
+		connReadBufPool.Put(c.rbuf)
+		c.rbuf = nil
+	}
+	return n, nil
+}
+
+func (c *BufferedConn) readConn(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.readAhead = n > 0 && n == len(p)
+	return n, err
+}
+
+// fill reads into a pooled buffer and keeps it only if it received data.
+func (c *BufferedConn) fill() error {
+	bp := connReadBufPool.Get().(*[]byte)
+	n, err := c.readConn(*bp)
+	if n == 0 {
+		connReadBufPool.Put(bp)
+		return err
+	}
+	c.rbuf, c.r, c.w, c.readErr = bp, 0, n, err
+	return nil
 }
 
 func (c *BufferedConn) Write(p []byte) (int, error) {

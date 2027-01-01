@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -27,6 +28,35 @@ var (
 	errClientResolveFailed = errors.New("resolve failed")
 	errClientDialFailed    = errors.New("dial failed")
 )
+
+// targetWriteTimeout is how long a target may accept no data at all before its
+// stream is closed. It is a variable so tests can shorten it.
+var targetWriteTimeout = 60 * time.Second
+
+// stallGuard fails a write once the peer has accepted nothing for timeout. A
+// target that stops reading fills the stream's buffer and then blocks the
+// session's receive loop. That stalls every stream of the session and hides
+// the client's disconnect.
+type stallGuard struct {
+	conn    net.Conn
+	timeout time.Duration
+}
+
+// Write restarts the timeout whenever some bytes were accepted, so a slow
+// target is not cut off.
+func (g stallGuard) Write(p []byte) (int, error) {
+	written := 0
+	for {
+		if err := g.conn.SetWriteDeadline(time.Now().Add(g.timeout)); err != nil {
+			return written, err
+		}
+		n, err := g.conn.Write(p[written:])
+		written += n
+		if n == 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			return written, err
+		}
+	}
+}
 
 var outboundCopyBufPool = sync.Pool{
 	New: func() any {
@@ -99,13 +129,16 @@ func proxyOutboundTCP(ctx context.Context, conn net.Conn, destination M.Socksadd
 		st.SetState(stats.StreamStateEstablished)
 	}
 
+	target := stallGuard{conn: c, timeout: targetWriteTimeout}
 	var group task.Group
 	group.Append("upload", func(ctx context.Context) error {
-		err := copyPooled(c, conn)
-		if err == nil {
-			N.CloseWrite(c)
-		} else {
-			common.Close(c)
+		// cmdFIN closes the whole stream, so nobody is left to receive the
+		// download. With only a half-close, a target that stays silent would
+		// block the download forever, beyond the reach of Session.Close.
+		defer common.Close(c)
+		err := copyPooled(target, conn)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			logrus.Debugln("proxyOutboundTCP: target stopped reading:", destination)
 		}
 		return err
 	})

@@ -465,6 +465,43 @@ func TestClientSessionReuse(t *testing.T) {
 	}
 }
 
+func TestSynTimeoutFiresOnReusedSession(t *testing.T) {
+	oldTimeout := synAckTimeout
+	synAckTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { synAckTimeout = oldTimeout })
+
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
+	go func() { _, _ = io.Copy(io.Discard, serverConn) }()
+	sess := NewClientSession(clientConn, &padding.DefaultPaddingFactory)
+	defer sess.Close()
+	sess.Run()
+	writeFrame(t, serverConn, encodeFrame(cmdServerSettings, 0, []byte("v=2")))
+	// net.Pipe delivers this frame only after the client handled the previous
+	// one, so the peer version is stored once the write returns.
+	writeFrame(t, serverConn, encodeFrame(cmdHeartResponse, 0, nil))
+
+	for sid := uint32(1); sid <= 3; sid++ {
+		if _, err := sess.OpenStream(); err != nil {
+			t.Fatal(err)
+		}
+		writeFrame(t, serverConn, encodeFrame(cmdSYNACK, sid, nil))
+	}
+	time.Sleep(2 * synAckTimeout)
+	if sess.IsClosed() {
+		t.Fatal("session closed although every SYN was acknowledged")
+	}
+
+	if _, err := sess.OpenStream(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sess.die:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session still open after a missing SYNACK")
+	}
+}
+
 func TestStreamReadDeadline(t *testing.T) {
 	cConn, sConn := newMemConnPair()
 	defer cConn.Close()
