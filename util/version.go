@@ -1,3 +1,3 @@
 package util
 
-var ProgramVersionName = "anytls/2026.12.7"
+var ProgramVersionName = "anytls/2027.1.1"
