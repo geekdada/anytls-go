@@ -34,6 +34,10 @@ const maxServerStreams = 1024
 // maxFramePayload is the largest payload the 16-bit frame length can carry.
 const maxFramePayload = math.MaxUint16
 
+// synAckTimeout is how long a v2 client waits for SYNACK before it closes the
+// session as stuck. It is a variable so tests can shorten it.
+var synAckTimeout = 3 * time.Second
+
 const (
 	sessionReadBufSize = 64*1024 + headerOverHeadSize // fits any max uint16 frame + 7-byte header contiguously
 	writeBufInitCap    = 64 * 1024
@@ -303,18 +307,19 @@ func (s *Session) armSynTimer() {
 	s.synDoneLock.Lock()
 	s.synGen++
 	gen := s.synGen
-	if s.synTimer == nil {
-		s.synTimer = time.AfterFunc(time.Second*3, func() {
-			s.synDoneLock.Lock()
-			match := s.synGen == gen
-			s.synDoneLock.Unlock()
-			if match {
-				s.Close()
-			}
-		})
-	} else {
-		s.synTimer.Reset(time.Second * 3)
+	if s.synTimer != nil {
+		s.synTimer.Stop()
 	}
+	// The callback captures gen, so every arm needs a new timer. A reused timer
+	// would compare against the first generation and never fire again.
+	s.synTimer = time.AfterFunc(synAckTimeout, func() {
+		s.synDoneLock.Lock()
+		match := s.synGen == gen
+		s.synDoneLock.Unlock()
+		if match {
+			s.Close()
+		}
+	})
 	s.synDoneLock.Unlock()
 }
 
