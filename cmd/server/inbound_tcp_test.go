@@ -181,6 +181,71 @@ func TestTCPTrafficExcludesTargetHeader(t *testing.T) {
 	waitTraffic(t, registry, stats.TrafficEntry{Tx: 4, Rx: 4})
 }
 
+func TestFINReleasesSilentTarget(t *testing.T) {
+	target, uploaded := silentTarget(t, "pong")
+	registry := stats.NewRegistry()
+	conn := openStream(t, registry, target, []byte("ping"), newOutboundPolicy(nil, nil, false, nil))
+	if got := readPSH(t, conn, 1); string(got) != "pong" {
+		t.Fatalf("reply = %q, want pong", got)
+	}
+
+	if _, err := conn.Write(append(frameBytes(2, 1, []byte("-tail")), frameBytes(3, 1, nil)...)); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case got := <-uploaded:
+		if got != "ping-tail" {
+			t.Fatalf("target received %q, want ping-tail", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("target never saw the upload end")
+	}
+	waitNoStreams(t, registry)
+}
+
+// silentTarget replies once, then ignores the end of the upload and keeps its
+// connection open until the test ends. It reports everything it received.
+func silentTarget(t *testing.T, reply string) (M.Socksaddr, <-chan string) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	uploaded := make(chan string, 1)
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.WriteString(c, reply)
+		body, _ := io.ReadAll(c)
+		uploaded <- string(body)
+		<-stop
+	}()
+	return M.SocksaddrFromNet(l.Addr()), uploaded
+}
+
+// waitNoStreams waits until every stream handler has returned.
+func waitNoStreams(t *testing.T, registry *stats.Registry) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rows := registry.DumpStreams()
+		if len(rows) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("leaked streams = %+v, want none", rows)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // openStream authenticates to a server that reports to registry and uses
 // policy, opens stream 1 to target and sends body on it.
 func openStream(t *testing.T, registry *stats.Registry, target M.Socksaddr, body []byte, policy *outboundPolicy) net.Conn {

@@ -101,13 +101,11 @@ func proxyOutboundTCP(ctx context.Context, conn net.Conn, destination M.Socksadd
 
 	var group task.Group
 	group.Append("upload", func(ctx context.Context) error {
-		err := copyPooled(c, conn)
-		if err == nil {
-			N.CloseWrite(c)
-		} else {
-			common.Close(c)
-		}
-		return err
+		// cmdFIN closes the whole stream, so nobody is left to receive the
+		// download. With only a half-close, a target that stays silent would
+		// block the download forever, beyond the reach of Session.Close.
+		defer common.Close(c)
+		return copyPooled(c, conn)
 	})
 	group.Append("download", func(ctx context.Context) error {
 		defer common.Close(conn)
